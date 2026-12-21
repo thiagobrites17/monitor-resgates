@@ -47,8 +47,9 @@ jobs:
           COLECOES: ${{ vars.COLECOES || 'Reward' }}
           PLANO: ${{ vars.PLANO }}
           MINUTOS_LEMBRETE: ${{ vars.MINUTOS_LEMBRETE || '10' }}
+          TESTE: ${{ inputs.teste }}
         run: |
-          if [ "${{ inputs.teste }}" = "true" ]; then
+          if [ "$TESTE" = "true" ]; then
             python monitor.py --teste
           else
             python monitor.py

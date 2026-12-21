@@ -301,7 +301,7 @@ def salvar_estado(caminho, estado):
 # ---------------------------------------------------------------- principal
 def checar(itens, estado, agora, minutos_lembrete, plano):
     """Compara os itens atuais com o estado salvo. Devolve (mensagens, novo_estado)."""
-    primeira_vez = estado is None
+    primeira_vez = not estado or "itens" not in estado
     anteriores = (estado or {}).get("itens", {})
     novo = {"itens": {}, "atualizado": agora.isoformat()}
     mensagens = []

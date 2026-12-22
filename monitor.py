@@ -1,32 +1,38 @@
 """
 Monitor de resgates do Sócio 5 Estrelas (app Nação Azul).
 
-Consulta as coleções do Firestore usadas pelo app e avisa no Telegram:
-  - quando aparece um item novo (com o horário de abertura);
-  - alguns minutos antes de um item abrir;
-  - quando um item esgotado volta a ter estoque.
+Cada execução fica ligada por alguns minutos (padrão 28) e:
+  - checa novidades no início (item novo, estoque que voltou, horário alterado);
+  - manda um lembrete alguns minutos antes de cada abertura (padrão 5);
+  - responde comandos no Telegram enquanto está ligada.
+
+Comandos do Telegram:
+  /novidades  checa agora e diz se há algo novo
+  /ativos     lista os itens programados e os abertos com estoque
+  /status     mostra a situação do monitor
+  /ajuda      lista os comandos
 
 Configuração por variáveis de ambiente (no GitHub ficam em Secrets):
-  FIREBASE_API_KEY        chave AIzaSy... usada pelo app (obrigatória)
-  FIREBASE_REFRESH_TOKEN  refresh token do seu login no app (obrigatória)
-  TELEGRAM_BOT_TOKEN      token do bot criado no @BotFather (obrigatória)
-  TELEGRAM_CHAT_ID        seu chat id no Telegram (obrigatória)
-  ANDROID_PACKAGE         opcional: valor do cabeçalho X-Android-Package
-  ANDROID_CERT            opcional: valor do cabeçalho X-Android-Cert
-  COLECOES                opcional: padrão "Reward" (ex.: "Reward,Sweepstake")
-  PLANO                   opcional: ex. "CABULOSO MAX" para ignorar itens
-                          que não estão disponíveis no seu plano
-  MINUTOS_LEMBRETE        opcional: padrão 10
-  ARQUIVO_ESTADO          opcional: padrão "state/estado.json"
+  FIREBASE_API_KEY, FIREBASE_REFRESH_TOKEN      login no app (obrigatórias)
+  TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID          bot e chat (obrigatórias)
+  ANDROID_PACKAGE, ANDROID_CERT                 opcionais (cabeçalhos do app)
+  COLECOES          padrão "Reward" (ex.: "Reward,Sweepstake")
+  PLANO             ex. "CABULOSO MAX": ignora itens fora do seu plano
+  MINUTOS_LEMBRETE  padrão 5
+  DURACAO_MINUTOS   quanto tempo cada execução fica ligada (padrão 28)
+  INTERVALO_MINUTOS de quanto em quanto tempo uma execução começa (padrão 30)
+  ARQUIVO_ESTADO    padrão "state/estado.json"
 
 Uso:
-  python monitor.py           roda uma checagem
+  python monitor.py           execução normal
   python monitor.py --teste   só manda uma mensagem de teste no Telegram
+  python monitor.py --uma-vez checa uma vez e sai, sem ouvir comandos
 """
 
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +46,15 @@ URL_QUERY = (
     f"https://firestore.googleapis.com/v1/projects/{PROJETO}"
     "/databases/(default)/documents:runQuery"
 )
+LIMITE_TELEGRAM = 3900
+MAX_ITENS_ATIVOS = 40
+
+COMANDOS = [
+    ("novidades", "Checa agora se há algo novo"),
+    ("ativos", "Itens programados e abertos com estoque"),
+    ("status", "Situação do monitor"),
+    ("ajuda", "Lista os comandos"),
+]
 
 
 # ----------------------------------------------------------------- utilidades
@@ -52,13 +67,17 @@ def env(nome, padrao=None, obrigatorio=False):
     return valor
 
 
+def agora_utc():
+    return datetime.now(timezone.utc)
+
+
 def mascarar(valor):
     """Esconde um segredo nos logs do GitHub Actions."""
     if os.environ.get("GITHUB_ACTIONS") and valor:
         print(f"::add-mask::{valor}")
 
 
-def http_json(url, dados=None, cabecalhos=None, form=False, tentativas=3):
+def http_json(url, dados=None, cabecalhos=None, form=False, tentativas=3, timeout=30):
     cabecalhos = dict(cabecalhos or {})
     corpo = None
     if dados is not None:
@@ -69,19 +88,19 @@ def http_json(url, dados=None, cabecalhos=None, form=False, tentativas=3):
             corpo = json.dumps(dados).encode()
             cabecalhos["Content-Type"] = "application/json"
     ultimo_erro = None
-    for _ in range(tentativas):
+    for tentativa in range(tentativas):
         req = urllib.request.Request(url, data=corpo, headers=cabecalhos)
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as e:
             detalhe = e.read().decode(errors="replace")[:500]
-            # erros 4xx não melhoram tentando de novo
-            if 400 <= e.code < 500:
+            if 400 <= e.code < 500 and e.code != 429:
                 raise RuntimeError(f"HTTP {e.code}: {detalhe}") from None
             ultimo_erro = RuntimeError(f"HTTP {e.code}: {detalhe}")
-        except urllib.error.URLError as e:
-            ultimo_erro = RuntimeError(f"Falha de rede: {e.reason}")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            ultimo_erro = RuntimeError(f"Falha de rede: {getattr(e, 'reason', e)}")
+        time.sleep(2 * (tentativa + 1))
     raise ultimo_erro
 
 
@@ -107,6 +126,10 @@ def fmt_data(dt):
     return dt.astimezone(FUSO).strftime("%d/%m às %Hh%M")
 
 
+def fmt_hora(dt):
+    return dt.astimezone(FUSO).strftime("%d/%m %Hh%M") if dt else "?"
+
+
 def fmt_duracao(delta):
     minutos = int(delta.total_seconds() // 60)
     if minutos < 60:
@@ -115,6 +138,10 @@ def fmt_duracao(delta):
     if horas < 48:
         return f"{horas}h{minutos:02d}"
     return f"{horas // 24} dias"
+
+
+def escapar(texto):
+    return str(texto).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 # ------------------------------------------------------------ Firestore/Auth
@@ -142,12 +169,10 @@ def valor_firestore(v):
 
 def obter_id_token(api_key, refresh_token):
     cab = {}
-    pacote = env("ANDROID_PACKAGE")
-    cert = env("ANDROID_CERT")
-    if pacote:
-        cab["X-Android-Package"] = pacote
-    if cert:
-        cab["X-Android-Cert"] = cert
+    if env("ANDROID_PACKAGE"):
+        cab["X-Android-Package"] = env("ANDROID_PACKAGE")
+    if env("ANDROID_CERT"):
+        cab["X-Android-Cert"] = env("ANDROID_CERT")
     resp = http_json(
         URL_TOKEN.format(key=api_key),
         {"grant_type": "refresh_token", "refresh_token": refresh_token},
@@ -173,7 +198,7 @@ def consultar_colecao(id_token, colecao):
         }
     }
     resp = http_json(
-        URL_QUERY, consulta, cabecalhos={"Authorization": f"Bearer {id_token}"}
+        URL_QUERY, consulta, cabecalhos={"Authorization": f"Bearer {id_token}"}, timeout=60
     )
     docs = []
     for linha in resp:
@@ -203,18 +228,18 @@ def resumir(doc):
         if isinstance(registros, dict):
             registros = [registros]
 
-    # pega o lote ativo mais relevante (o que abre primeiro e ainda vale)
     lote = {}
     validos = [r for r in registros if isinstance(r, dict) and r.get("Active__c", True)]
     if validos:
-        validos.sort(key=lambda r: para_data(r.get("StartDate__c")) or datetime.max.replace(tzinfo=timezone.utc))
+        fim_dos_tempos = datetime.max.replace(tzinfo=timezone.utc)
+        validos.sort(key=lambda r: para_data(r.get("StartDate__c")) or fim_dos_tempos)
         lote = validos[0]
 
     inicio = para_data(lote.get("StartDate__c") or c.get("StartDate__c"))
     fim = para_data(lote.get("CloseDate__c") or c.get("EndDate__c"))
     restante = lote.get("Remaining__c")
-    if restante is None:
-        restante = sum(int(r.get("Remaining__c") or 0) for r in validos) if validos else None
+    if restante is None and validos:
+        restante = sum(int(r.get("Remaining__c") or 0) for r in validos)
 
     return {
         "id": c.get("Id") or doc["path"].rsplit("/", 1)[-1],
@@ -229,7 +254,6 @@ def resumir(doc):
         "limite": lote.get("LimitUser__c") or c.get("LimitUser__c"),
         "planos": c.get("LoyaltyAvailable__c") or "",
         "criado": doc.get("criado"),
-        "imagem": c.get("ImageUrl__c"),
     }
 
 
@@ -240,12 +264,14 @@ def disponivel_no_plano(item, plano):
     return plano.strip().upper() in planos
 
 
-def descrever(item):
+def tipo_item(item):
     if item["colecao"] == "Sweepstake":
-        tipo = "Sorteio"
-    else:
-        tipo = f"Resgate ({item['secao']})" if item.get("secao") else "Resgate"
-    linhas = [f"<b>{tipo}: {escapar(item['nome'])}</b>"]
+        return "Sorteio"
+    return f"Resgate ({item['secao']})" if item.get("secao") else "Resgate"
+
+
+def descrever(item):
+    linhas = [f"<b>{tipo_item(item)}: {escapar(item['nome'])}</b>"]
     if item["estrelas"] is not None:
         linhas.append(f"⭐ {item['estrelas']} estrelas")
     inicio = para_data(item["inicio"])
@@ -259,35 +285,17 @@ def descrever(item):
     return "\n".join(linhas)
 
 
-def escapar(texto):
-    return (
-        str(texto).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    )
+def tem_estoque(item):
+    return item.get("restante") is None or item["restante"] > 0
 
 
-# ---------------------------------------------------------------- Telegram
-def enviar_telegram(texto):
-    token = env("TELEGRAM_BOT_TOKEN", obrigatorio=True)
-    chat = env("TELEGRAM_CHAT_ID", obrigatorio=True)
-    mascarar(token)
-    http_json(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        {
-            "chat_id": chat,
-            "text": texto,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-    )
-
-
-# ------------------------------------------------------------------ estado
+# ------------------------------------------------------------------- estado
 def carregar_estado(caminho):
     try:
         with open(caminho, encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return None
+        return {}
 
 
 def salvar_estado(caminho, estado):
@@ -298,12 +306,12 @@ def salvar_estado(caminho, estado):
     os.replace(tmp, caminho)
 
 
-# ---------------------------------------------------------------- principal
-def checar(itens, estado, agora, minutos_lembrete, plano):
-    """Compara os itens atuais com o estado salvo. Devolve (mensagens, novo_estado)."""
-    primeira_vez = not estado or "itens" not in estado
-    anteriores = (estado or {}).get("itens", {})
-    novo = {"itens": {}, "atualizado": agora.isoformat()}
+def comparar(itens, estado, agora, plano):
+    """Compara os itens atuais com o estado salvo e atualiza o estado.
+    Devolve (mensagens, quantidade de novidades)."""
+    primeira_vez = "itens" not in estado
+    anteriores = estado.get("itens", {})
+    atuais = {}
     mensagens = []
 
     for item in itens:
@@ -314,6 +322,8 @@ def checar(itens, estado, agora, minutos_lembrete, plano):
         inicio = para_data(item["inicio"])
         registro = dict(item)
         registro["lembrado"] = bool(antes and antes.get("lembrado"))
+        if inicio and inicio <= agora:
+            registro["lembrado"] = True
 
         if antes is None and not primeira_vez:
             texto = "🆕 " + descrever(item)
@@ -326,101 +336,296 @@ def checar(itens, estado, agora, minutos_lembrete, plano):
                 texto += "\n✅ Já está aberto!"
             mensagens.append(texto)
         elif antes is not None:
-            antes_rest = antes.get("restante")
-            agora_rest = item.get("restante")
-            if (
-                antes_rest is not None
-                and agora_rest is not None
-                and antes_rest <= 0 < agora_rest
-            ):
+            antes_rest, agora_rest = antes.get("restante"), item.get("restante")
+            if antes_rest is not None and agora_rest is not None and antes_rest <= 0 < agora_rest:
                 mensagens.append("🔁 Voltou estoque!\n" + descrever(item))
             elif antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
                 mensagens.append("📅 Horário alterado\n" + descrever(item))
                 registro["lembrado"] = False
 
-        # lembrete antes de abrir
-        if (
-            inicio
-            and not registro["lembrado"]
-            and agora < inicio <= agora + timedelta(minutes=minutos_lembrete)
-        ):
-            falta = max(1, int((inicio - agora).total_seconds() // 60))
-            mensagens.append(f"⏰ Abre em ~{falta} min!\n" + descrever(item))
-            registro["lembrado"] = True
-        elif inicio and inicio <= agora:
-            registro["lembrado"] = True
+        atuais[chave] = registro
 
-        novo["itens"][chave] = registro
-
+    estado["itens"] = atuais
     if primeira_vez:
-        futuros = [
-            i for i in novo["itens"].values()
-            if para_data(i["inicio"]) and para_data(i["inicio"]) > agora
-        ]
-        por_secao = {}
-        for i in novo["itens"].values():
-            nome_secao = "Sorteios" if i["colecao"] == "Sweepstake" else (i.get("secao") or "Sem seção")
-            por_secao[nome_secao] = por_secao.get(nome_secao, 0) + 1
-        resumo = (
-            f"✅ Monitor de resgates ativo.\n"
-            f"{len(novo['itens'])} itens ativos agora:\n"
-            + "\n".join(f"• {escapar(s)}: {n}" for s, n in sorted(por_secao.items()))
-        )
-        if futuros:
-            resumo += "\n\nAinda vão abrir:\n" + "\n".join(
-                f"• {escapar(i['nome'])} — {fmt_data(para_data(i['inicio']))}"
-                for i in sorted(futuros, key=lambda i: i["inicio"])
-            )
-        mensagens.insert(0, resumo)
+        mensagens.insert(0, resumo_inicial(atuais, agora))
+        return mensagens, 0
+    return mensagens, len(mensagens)
 
-    return mensagens, novo
+
+def resumo_inicial(itens, agora):
+    por_secao = {}
+    for i in itens.values():
+        nome = "Sorteios" if i["colecao"] == "Sweepstake" else (i.get("secao") or "Sem seção")
+        por_secao[nome] = por_secao.get(nome, 0) + 1
+    texto = (
+        "✅ Monitor de resgates ativo.\n"
+        f"{len(itens)} itens ativos agora:\n"
+        + "\n".join(f"• {escapar(s)}: {n}" for s, n in sorted(por_secao.items()))
+    )
+    futuros = programados(itens, agora)
+    if futuros:
+        texto += "\n\nAinda vão abrir:\n" + "\n".join(
+            f"• {escapar(i['nome'])} — {fmt_data(para_data(i['inicio']))}" for i in futuros
+        )
+    return texto + "\n\nMande /ajuda para ver os comandos."
+
+
+def programados(itens, agora):
+    futuros = [i for i in itens.values() if para_data(i["inicio"]) and para_data(i["inicio"]) > agora]
+    return sorted(futuros, key=lambda i: i["inicio"])
+
+
+def lembretes_devidos(estado, agora, minutos):
+    """Itens que abrem em até `minutos` e ainda não foram lembrados."""
+    devidos = []
+    for item in estado.get("itens", {}).values():
+        inicio = para_data(item["inicio"])
+        if inicio and not item.get("lembrado") and agora < inicio <= agora + timedelta(minutes=minutos):
+            falta = max(1, round((inicio - agora).total_seconds() / 60))
+            devidos.append(f"⏰ Abre em ~{falta} min!\n" + descrever(item))
+            item["lembrado"] = True
+    return devidos
+
+
+def proximo_lembrete(estado, agora, minutos):
+    """Quando o próximo lembrete deve ser enviado (ou None)."""
+    horarios = []
+    for item in estado.get("itens", {}).values():
+        inicio = para_data(item["inicio"])
+        if inicio and not item.get("lembrado") and inicio > agora:
+            horarios.append(inicio - timedelta(minutes=minutos))
+    return min(horarios) if horarios else None
+
+
+# ---------------------------------------------------------------- Telegram
+class Telegram:
+    def __init__(self, token, chat_id):
+        self.base = f"https://api.telegram.org/bot{token}"
+        self.chat_id = str(chat_id)
+        mascarar(token)
+
+    def enviar(self, texto):
+        for parte in dividir(texto):
+            http_json(
+                f"{self.base}/sendMessage",
+                {
+                    "chat_id": self.chat_id,
+                    "text": parte,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+            )
+
+    def atualizacoes(self, offset, espera):
+        params = {"timeout": int(espera), "allowed_updates": json.dumps(["message"])}
+        if offset:
+            params["offset"] = offset
+        url = f"{self.base}/getUpdates?" + urllib.parse.urlencode(params)
+        resp = http_json(url, timeout=espera + 15)
+        return resp.get("result", [])
+
+    def registrar_comandos(self):
+        try:
+            http_json(
+                f"{self.base}/setMyCommands",
+                {"commands": [{"command": c, "description": d} for c, d in COMANDOS]},
+            )
+        except Exception as e:
+            print(f"Não consegui registrar os comandos: {e}")
+
+
+def dividir(texto, limite=LIMITE_TELEGRAM):
+    """Quebra mensagens longas em partes, sem cortar linhas."""
+    partes, atual = [], ""
+    for linha in texto.split("\n"):
+        if len(atual) + len(linha) + 1 > limite and atual:
+            partes.append(atual)
+            atual = ""
+        atual += ("\n" if atual else "") + linha
+    if atual:
+        partes.append(atual)
+    return partes
+
+
+# ---------------------------------------------------------------- monitor
+class Monitor:
+    def __init__(self):
+        self.api_key = env("FIREBASE_API_KEY", obrigatorio=True)
+        self.refresh = env("FIREBASE_REFRESH_TOKEN", obrigatorio=True)
+        mascarar(self.api_key)
+        mascarar(self.refresh)
+        self.colecoes = [c.strip() for c in env("COLECOES", "Reward").split(",") if c.strip()]
+        self.plano = env("PLANO")
+        self.minutos = int(env("MINUTOS_LEMBRETE", "5"))
+        self.duracao = float(env("DURACAO_MINUTOS", "28"))
+        self.intervalo = int(env("INTERVALO_MINUTOS", "30"))
+        self.caminho = env("ARQUIVO_ESTADO", "state/estado.json")
+        self.tg = Telegram(
+            env("TELEGRAM_BOT_TOKEN", obrigatorio=True), env("TELEGRAM_CHAT_ID", obrigatorio=True)
+        )
+        self.estado = carregar_estado(self.caminho)
+
+    def salvar(self):
+        salvar_estado(self.caminho, self.estado)
+
+    def checar(self):
+        """Consulta o app e manda os avisos. Devolve quantas novidades houve."""
+        agora = agora_utc()
+        try:
+            id_token = obter_id_token(self.api_key, self.refresh)
+            docs = []
+            for col in self.colecoes:
+                docs.extend(consultar_colecao(id_token, col))
+        except Exception as e:
+            print(f"Falha ao consultar: {e}")
+            if not self.estado.get("erro_avisado"):
+                self.tg.enviar(
+                    "⚠️ O monitor de resgates não conseguiu consultar o app.\n"
+                    "Pode ser que o login tenha expirado. Veja os logs no GitHub."
+                )
+                self.estado["erro_avisado"] = True
+                self.salvar()
+            raise
+        self.estado.pop("erro_avisado", None)
+        mensagens, novidades = comparar([resumir(d) for d in docs], self.estado, agora, self.plano)
+        mensagens += lembretes_devidos(self.estado, agora, self.minutos)
+        self.estado["ultima_checagem"] = agora.isoformat()
+        self.salvar()
+        for m in mensagens:
+            self.tg.enviar(m)
+        print(f"{len(docs)} itens consultados, {len(mensagens)} avisos enviados.")
+        return novidades
+
+    # ------------------------------------------------------------ comandos
+    def responder(self, texto):
+        cmd = texto.strip().split()[0].split("@")[0].lower() if texto.strip() else ""
+        if cmd in ("/novidades", "/call"):
+            self.tg.enviar("🔎 Checando agora...")
+            try:
+                novidades = self.checar()
+            except Exception:
+                self.tg.enviar("⚠️ Não consegui consultar o app agora. Tente de novo em instantes.")
+                return
+            if novidades == 0:
+                self.tg.enviar(f"Nada de novo desde a última checagem. ({self.texto_programados(3)})")
+        elif cmd == "/ativos":
+            self.tg.enviar(self.texto_ativos())
+        elif cmd == "/status":
+            self.tg.enviar(self.texto_status())
+        elif cmd in ("/ajuda", "/start", "/help"):
+            self.tg.enviar(
+                "🤖 <b>Comandos</b>\n"
+                + "\n".join(f"/{c} — {d}" for c, d in COMANDOS)
+                + f"\n\nAviso automático: itens novos, estoque que volta e lembrete "
+                f"{self.minutos} min antes de cada abertura. Checagem automática a cada "
+                f"{self.intervalo} min."
+            )
+        else:
+            self.tg.enviar("Não conheço esse comando. Mande /ajuda.")
+
+    def texto_programados(self, limite):
+        futuros = programados(self.estado.get("itens", {}), agora_utc())
+        if not futuros:
+            return "nenhum item programado"
+        prox = futuros[0]
+        return f"próximo: {escapar(prox['nome'])} — {fmt_data(para_data(prox['inicio']))}"
+
+    def texto_ativos(self):
+        agora = agora_utc()
+        itens = self.estado.get("itens", {}).values()
+        futuros = programados(self.estado.get("itens", {}), agora)
+        abertos = [
+            i for i in itens
+            if tem_estoque(i)
+            and (not para_data(i["inicio"]) or para_data(i["inicio"]) <= agora)
+            and (not para_data(i["fim"]) or para_data(i["fim"]) > agora)
+        ]
+        abertos.sort(key=lambda i: i.get("criado") or "", reverse=True)
+
+        linhas = [f"📅 <b>Programados ({len(futuros)})</b>"]
+        linhas += [
+            f"• {escapar(i['nome'])} — {fmt_hora(para_data(i['inicio']))} — ⭐{i['estrelas']}"
+            for i in futuros
+        ] or ["• nenhum"]
+        linhas.append(f"\n🟢 <b>Abertos com estoque ({len(abertos)})</b>")
+        for i in abertos[:MAX_ITENS_ATIVOS]:
+            estoque = f" — 📦{i['restante']}" if i.get("restante") is not None else ""
+            linhas.append(f"• {escapar(i['nome'])} — ⭐{i['estrelas']}{estoque}")
+        if len(abertos) > MAX_ITENS_ATIVOS:
+            linhas.append(f"… e mais {len(abertos) - MAX_ITENS_ATIVOS} (mostrando os mais recentes)")
+        if not abertos:
+            linhas.append("• nenhum")
+        ult = para_data(self.estado.get("ultima_checagem"))
+        linhas.append(f"\nDados da checagem de {fmt_hora(ult)}. Use /novidades para atualizar.")
+        return "\n".join(linhas)
+
+    def texto_status(self):
+        ult = para_data(self.estado.get("ultima_checagem"))
+        itens = self.estado.get("itens", {})
+        return (
+            "📊 <b>Status do monitor</b>\n"
+            f"Última checagem: {fmt_hora(ult)}\n"
+            f"Itens acompanhados: {len(itens)}\n"
+            f"Programados: {len(programados(itens, agora_utc()))} "
+            f"({self.texto_programados(1)})\n"
+            f"Esta execução fica ligada até {fmt_hora(self.fim)}; "
+            f"a próxima começa a cada {self.intervalo} min."
+        )
+
+    # -------------------------------------------------------------- laço
+    def rodar(self, uma_vez=False):
+        self.fim = agora_utc() + timedelta(minutes=self.duracao)
+        try:
+            self.checar()
+        except Exception:
+            if uma_vez:
+                sys.exit(1)
+        if uma_vez:
+            return
+        self.tg.registrar_comandos()
+
+        while True:
+            agora = agora_utc()
+            restante = (self.fim - agora).total_seconds()
+            if restante <= 5:
+                break
+            for m in lembretes_devidos(self.estado, agora, self.minutos):
+                self.tg.enviar(m)
+                self.salvar()
+            espera = min(50, restante - 2)
+            prox = proximo_lembrete(self.estado, agora, self.minutos)
+            if prox:
+                espera = min(espera, max(1, (prox - agora).total_seconds()))
+            try:
+                updates = self.tg.atualizacoes(self.estado.get("offset"), espera)
+            except Exception as e:
+                print(f"Falha ao ler o Telegram: {e}")
+                time.sleep(min(10, max(1, restante - 2)))
+                continue
+            for u in updates:
+                self.estado["offset"] = u["update_id"] + 1
+                msg = u.get("message") or {}
+                if str(msg.get("chat", {}).get("id")) != self.tg.chat_id:
+                    continue  # ignora mensagens de outros chats
+                texto = msg.get("text") or ""
+                if texto.startswith("/"):
+                    try:
+                        self.responder(texto)
+                    except Exception as e:
+                        print(f"Falha ao responder {texto!r}: {e}")
+            if updates:
+                self.salvar()
+        self.salvar()
 
 
 def main():
     if "--teste" in sys.argv:
-        enviar_telegram("✅ Teste do monitor de resgates: o Telegram está funcionando!")
+        Telegram(
+            env("TELEGRAM_BOT_TOKEN", obrigatorio=True), env("TELEGRAM_CHAT_ID", obrigatorio=True)
+        ).enviar("✅ Teste do monitor de resgates: o Telegram está funcionando!")
         print("Mensagem de teste enviada.")
         return
-
-    api_key = env("FIREBASE_API_KEY", obrigatorio=True)
-    refresh = env("FIREBASE_REFRESH_TOKEN", obrigatorio=True)
-    mascarar(api_key)
-    mascarar(refresh)
-    colecoes = [c.strip() for c in env("COLECOES", "Reward").split(",") if c.strip()]
-    plano = env("PLANO")
-    minutos = int(env("MINUTOS_LEMBRETE", "10"))
-    caminho = env("ARQUIVO_ESTADO", "state/estado.json")
-
-    try:
-        id_token = obter_id_token(api_key, refresh)
-        docs = []
-        for col in colecoes:
-            docs.extend(consultar_colecao(id_token, col))
-    except Exception as e:  # avisa uma vez se o login parar de funcionar
-        estado = carregar_estado(caminho) or {}
-        print(f"Falha ao consultar: {e}")
-        if not estado.get("erro_avisado"):
-            try:
-                enviar_telegram(
-                    "⚠️ O monitor de resgates não conseguiu consultar o app.\n"
-                    "Pode ser que o login tenha expirado. Veja os logs no GitHub."
-                )
-            except Exception as e2:
-                print(f"Também falhou ao avisar no Telegram: {e2}")
-            estado["erro_avisado"] = True
-            salvar_estado(caminho, estado)
-        sys.exit(1)
-
-    itens = [resumir(d) for d in docs]
-    agora = datetime.now(timezone.utc)
-    mensagens, novo_estado = checar(
-        itens, carregar_estado(caminho), agora, minutos, plano
-    )
-
-    for m in mensagens:
-        enviar_telegram(m)
-    salvar_estado(caminho, novo_estado)
-    print(f"{len(itens)} itens consultados, {len(mensagens)} avisos enviados.")
+    Monitor().rodar(uma_vez="--uma-vez" in sys.argv)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ URL_QUERY = (
     "/databases/(default)/documents:runQuery"
 )
 LIMITE_TELEGRAM = 3900
+LIMITE_LEGENDA = 1024  # tamanho máximo da legenda de uma foto no Telegram
 MAX_ITENS_ATIVOS = 40
 
 COMANDOS = [
@@ -260,6 +261,7 @@ def resumir(doc):
         "limite": lote.get("LimitUser__c") or c.get("LimitUser__c"),
         "planos": c.get("LoyaltyAvailable__c") or "",
         "criado": doc.get("criado"),
+        "imagem": c.get("ImageUrl__c") or c.get("ModalImageUrl__c"),
     }
 
 
@@ -340,11 +342,11 @@ def comparar(itens, estado, agora, plano):
                     texto += f" (publicado {fmt_duracao(inicio - criado)} antes de abrir)"
             elif inicio:
                 texto += "\n✅ Já está aberto!"
-            mensagens.append(texto)
+            mensagens.append((texto, item.get("imagem")))
         elif antes is not None:
             antes_rest, agora_rest = antes.get("restante"), item.get("restante")
             if antes_rest is not None and agora_rest is not None and antes_rest <= 0 < agora_rest:
-                mensagens.append("🔁 Voltou estoque!\n" + descrever(item))
+                mensagens.append(("🔁 Voltou estoque!\n" + descrever(item), item.get("imagem")))
             elif antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
                 mensagens.append("📅 Horário alterado\n" + descrever(item))
                 registro["lembrado"] = False
@@ -427,7 +429,26 @@ class Telegram:
         self.chat_id = str(chat_id)
         mascarar(token)
 
-    def enviar(self, texto):
+    def enviar(self, texto, imagem=None):
+        """Manda o texto. Com imagem, manda a foto com o texto de legenda;
+        se a foto falhar, manda só o texto."""
+        if isinstance(texto, tuple):
+            texto, imagem = texto
+        if imagem and len(texto) <= LIMITE_LEGENDA:
+            try:
+                http_json(
+                    f"{self.base}/sendPhoto",
+                    {
+                        "chat_id": self.chat_id,
+                        "photo": imagem,
+                        "caption": texto,
+                        "parse_mode": "HTML",
+                    },
+                    tentativas=1,
+                )
+                return
+            except Exception as e:
+                print(f"Não consegui mandar a imagem ({e}); mandando só o texto.")
         for parte in dividir(texto):
             http_json(
                 f"{self.base}/sendMessage",
@@ -722,12 +743,29 @@ class Monitor:
         self.salvar()
 
 
+def exemplo_ultimo():
+    """Reenvia o resgate publicado mais recentemente, como ficaria o aviso.
+    Não mexe no estado salvo."""
+    mon = Monitor()
+    itens = [resumir(d) for d in mon.consultar()]
+    itens = [i for i in itens if disponivel_no_plano(i, mon.plano)]
+    if not itens:
+        return
+    item = max(itens, key=lambda i: i.get("criado") or "")
+    mon.tg.enviar(("🧪 <i>Exemplo: último resgate publicado</i>\n🆕 " + descrever(item), item.get("imagem")))
+    print(f"Exemplo enviado: {item['nome']}")
+
+
 def main():
     if "--teste" in sys.argv:
         Telegram(
             env("TELEGRAM_BOT_TOKEN", obrigatorio=True), env("TELEGRAM_CHAT_ID", obrigatorio=True)
         ).enviar("✅ Teste do monitor de resgates: o Telegram está funcionando!")
         print("Mensagem de teste enviada.")
+        try:
+            exemplo_ultimo()
+        except Exception as e:
+            print(f"Não consegui mandar o exemplo: {e}")
         return
     Monitor().rodar(uma_vez="--uma-vez" in sys.argv)
 

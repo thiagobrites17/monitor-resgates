@@ -53,6 +53,7 @@ URL_QUERY = (
 )
 LIMITE_TELEGRAM = 3900
 LIMITE_LEGENDA = 1024  # tamanho máximo da legenda de uma foto no Telegram
+LIMITE_FOTO = 10 * 1024 * 1024  # tamanho máximo de foto enviada como arquivo
 MAX_ITENS_ATIVOS = 40
 
 COMANDOS = [
@@ -435,6 +436,13 @@ class Telegram:
         if isinstance(texto, tuple):
             texto, imagem = texto
         if imagem and len(texto) <= LIMITE_LEGENDA:
+            # 1º: baixa a foto aqui e manda o arquivo (mais confiável);
+            # 2º: deixa o Telegram buscar pelo link; 3º: só o texto.
+            try:
+                self.enviar_foto_arquivo(imagem, texto)
+                return
+            except Exception as e:
+                print(f"Foto por arquivo falhou ({e}); tentando pelo link.")
             try:
                 http_json(
                     f"{self.base}/sendPhoto",
@@ -459,6 +467,38 @@ class Telegram:
                     "disable_web_page_preview": True,
                 },
             )
+
+    def enviar_foto_arquivo(self, imagem, legenda):
+        req = urllib.request.Request(imagem, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            dados = resp.read(LIMITE_FOTO + 1)
+            tipo = resp.headers.get_content_type() or "image/png"
+        if len(dados) > LIMITE_FOTO:
+            raise RuntimeError("imagem grande demais")
+        nome = urllib.parse.unquote(imagem.rsplit("/", 1)[-1]) or "foto.png"
+        limite = "----monitor" + str(int(time.time() * 1000))
+        partes = []
+        for campo, valor in (("chat_id", self.chat_id), ("caption", legenda), ("parse_mode", "HTML")):
+            partes.append(
+                f'--{limite}\r\nContent-Disposition: form-data; name="{campo}"\r\n\r\n{valor}\r\n'.encode()
+            )
+        partes.append(
+            f'--{limite}\r\nContent-Disposition: form-data; name="photo"; filename="{nome}"\r\n'
+            f"Content-Type: {tipo}\r\n\r\n".encode()
+            + dados
+            + f"\r\n--{limite}--\r\n".encode()
+        )
+        corpo = b"".join(partes)
+        req = urllib.request.Request(
+            f"{self.base}/sendPhoto",
+            data=corpo,
+            headers={"Content-Type": f"multipart/form-data; boundary={limite}"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
 
     def atualizacoes(self, offset, espera):
         params = {"timeout": int(espera), "allowed_updates": json.dumps(["message"])}
@@ -757,6 +797,7 @@ def exemplo_ultimo():
 
 
 def main():
+    sys.stdout.reconfigure(line_buffering=True)  # logs aparecem na hora no GitHub
     if "--teste" in sys.argv:
         Telegram(
             env("TELEGRAM_BOT_TOKEN", obrigatorio=True), env("TELEGRAM_CHAT_ID", obrigatorio=True)

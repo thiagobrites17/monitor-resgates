@@ -23,6 +23,8 @@ Configuração por variáveis de ambiente (no GitHub ficam em Secrets):
   MINUTOS_LEMBRETE  padrão 5
   DURACAO_MINUTOS   quanto tempo cada execução fica ligada (padrão 28)
   INTERVALO_MINUTOS de quanto em quanto tempo uma execução começa (padrão 30)
+  PAUSA_INICIO      hora (Brasília) em que o monitor pausa (padrão 22)
+  PAUSA_FIM         hora (Brasília) em que o monitor volta (padrão 9)
   ARQUIVO_ESTADO    padrão "state/estado.json"
 
 Uso:
@@ -400,6 +402,23 @@ def proximo_lembrete(estado, agora, minutos):
     return min(horarios) if horarios else None
 
 
+# ------------------------------------------------------------------- pausa
+def em_pausa(dt, inicio, fim):
+    """True se dt (qualquer fuso) cai no horário de pausa [inicio, fim) de Brasília."""
+    if inicio == fim:
+        return False
+    h = dt.astimezone(FUSO).hour
+    return (h >= inicio or h < fim) if inicio > fim else (inicio <= h < fim)
+
+
+def proximo_horario(dt, hora):
+    """Próxima ocorrência (após dt) da hora cheia `hora` de Brasília, em UTC."""
+    local = dt.astimezone(FUSO).replace(minute=0, second=0, microsecond=0, hour=hora)
+    if local <= dt.astimezone(FUSO):
+        local += timedelta(days=1)
+    return local.astimezone(timezone.utc)
+
+
 # ---------------------------------------------------------------- Telegram
 class Telegram:
     def __init__(self, token, chat_id):
@@ -462,6 +481,8 @@ class Monitor:
         self.minutos = int(env("MINUTOS_LEMBRETE", "5"))
         self.duracao = float(env("DURACAO_MINUTOS", "28"))
         self.intervalo = int(env("INTERVALO_MINUTOS", "30"))
+        self.pausa_ini = int(env("PAUSA_INICIO", "22"))
+        self.pausa_fim = int(env("PAUSA_FIM", "9"))
         self.caminho = env("ARQUIVO_ESTADO", "state/estado.json")
         self.tg = Telegram(
             env("TELEGRAM_BOT_TOKEN", obrigatorio=True), env("TELEGRAM_CHAT_ID", obrigatorio=True)
@@ -610,12 +631,39 @@ class Monitor:
             f"Programados: {len(programados(itens, agora_utc()))} "
             f"({self.texto_programados(1)})\n"
             f"Esta execução fica ligada até {fmt_hora(self.fim)}; "
-            f"a próxima começa a cada {self.intervalo} min."
+            f"a próxima começa a cada {self.intervalo} min.\n"
+            f"Pausa diária: {self.pausa_ini}h às {self.pausa_fim}h."
         )
 
     # -------------------------------------------------------------- laço
+    def aviso_pausa(self):
+        """Antes de pausar, lista o que abre durante a pausa."""
+        agora = agora_utc()
+        volta = proximo_horario(agora, self.pausa_fim)
+        noite = [
+            i for i in programados(self.estado.get("itens", {}), agora)
+            if para_data(i["inicio"]) < volta + timedelta(minutes=self.minutos)
+        ]
+        texto = f"🌙 Monitor pausado até {self.pausa_fim}h. Cadastros feitos à noite serão avisados na volta."
+        if noite:
+            texto += "\n\n⚠️ <b>Abrem durante a pausa (sem lembrete):</b>\n" + "\n".join(
+                f"• {escapar(i['nome'])} — {fmt_hora(para_data(i['inicio']))} — ⭐{i['estrelas']}"
+                for i in noite
+            )
+        self.tg.enviar(texto)
+
     def rodar(self, uma_vez=False):
-        self.fim = agora_utc() + timedelta(minutes=self.duracao)
+        agora = agora_utc()
+        if em_pausa(agora, self.pausa_ini, self.pausa_fim):
+            # Execução no horário de pausa: só se foi pedida à mão (checagem avulsa).
+            if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+                print("Horário de pausa: nada a fazer.")
+                return
+            uma_vez = True
+        self.fim = min(
+            agora + timedelta(minutes=self.duracao),
+            proximo_horario(agora, self.pausa_ini),
+        )
         try:
             self.checar()
         except Exception:
@@ -656,6 +704,11 @@ class Monitor:
                         print(f"Falha ao responder {texto!r}: {e}")
             if updates:
                 self.salvar()
+        if em_pausa(self.fim + timedelta(minutes=1), self.pausa_ini, self.pausa_fim):
+            try:
+                self.aviso_pausa()
+            except Exception as e:
+                print(f"Falha ao avisar a pausa: {e}")
         self.salvar()
 
 

@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       teste:
-        description: "Só enviar mensagem de teste no Telegram"
+        description: "Só testar o Telegram (reenvia o último resgate como exemplo)"
         type: boolean
         default: false
 
@@ -24,7 +24,7 @@ permissions:
   actions: write   # usado para disparar a próxima execução e pelo keepalive
 
 concurrency:
-  group: monitor-resgates
+  group: monitor-resgates${{ inputs.teste && '-teste' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -68,7 +68,7 @@ jobs:
           fi
 
       - name: Salvar estado
-        if: always()
+        if: ${{ always() && inputs.teste != true }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

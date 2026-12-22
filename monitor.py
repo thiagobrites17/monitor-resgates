@@ -23,6 +23,7 @@ Configuração por variáveis de ambiente (no GitHub ficam em Secrets):
   MINUTOS_LEMBRETE  padrão 5
   DURACAO_MINUTOS   quanto tempo cada execução fica ligada (padrão 28)
   INTERVALO_MINUTOS de quanto em quanto tempo uma execução começa (padrão 30)
+  INTERVALO_CONSULTA_SEGUNDOS  de quanto em quanto tempo checa os produtos (padrão 60)
   PAUSA_INICIO      hora (Brasília) em que o monitor pausa (padrão 22)
   PAUSA_FIM         hora (Brasília) em que o monitor volta (padrão 9)
   ARQUIVO_ESTADO    padrão "state/estado.json"
@@ -481,6 +482,7 @@ class Monitor:
         self.minutos = int(env("MINUTOS_LEMBRETE", "5"))
         self.duracao = float(env("DURACAO_MINUTOS", "28"))
         self.intervalo = int(env("INTERVALO_MINUTOS", "30"))
+        self.consulta_seg = max(30, int(env("INTERVALO_CONSULTA_SEGUNDOS", "60")))
         self.pausa_ini = int(env("PAUSA_INICIO", "22"))
         self.pausa_fim = int(env("PAUSA_FIM", "9"))
         self.caminho = env("ARQUIVO_ESTADO", "state/estado.json")
@@ -561,7 +563,7 @@ class Monitor:
                 + "\n".join(f"/{c} — {d}" for c, d in COMANDOS)
                 + f"\n\nAviso automático: itens novos, estoque que volta e lembrete "
                 f"{self.minutos} min antes de cada abertura. Checagem automática a cada "
-                f"{self.intervalo} min."
+                f"{self.consulta_seg // 60 or 1} min."
             )
         else:
             self.tg.enviar("Não conheço esse comando. Mande /ajuda.")
@@ -631,7 +633,7 @@ class Monitor:
             f"Programados: {len(programados(itens, agora_utc()))} "
             f"({self.texto_programados(1)})\n"
             f"Esta execução fica ligada até {fmt_hora(self.fim)}; "
-            f"a próxima começa a cada {self.intervalo} min.\n"
+            f"checagem de produtos a cada {self.consulta_seg} s.\n"
             f"Pausa diária: {self.pausa_ini}h às {self.pausa_fim}h."
         )
 
@@ -672,16 +674,24 @@ class Monitor:
         if uma_vez:
             return
         self.tg.registrar_comandos()
+        proxima_checagem = agora_utc() + timedelta(seconds=self.consulta_seg)
 
         while True:
             agora = agora_utc()
             restante = (self.fim - agora).total_seconds()
             if restante <= 5:
                 break
+            if agora >= proxima_checagem:
+                try:
+                    self.checar()
+                except Exception:
+                    pass  # o aviso de falha já foi mandado uma vez em checar()
+                proxima_checagem = agora_utc() + timedelta(seconds=self.consulta_seg)
+                continue
             for m in lembretes_devidos(self.estado, agora, self.minutos):
                 self.tg.enviar(m)
                 self.salvar()
-            espera = min(50, restante - 2)
+            espera = min(50, restante - 2, max(1, (proxima_checagem - agora).total_seconds()))
             prox = proximo_lembrete(self.estado, agora, self.minutos)
             if prox:
                 espera = min(espera, max(1, (prox - agora).total_seconds()))

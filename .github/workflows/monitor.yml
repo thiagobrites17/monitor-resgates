@@ -2,12 +2,16 @@ name: Monitor de resgates
 
 # Cada execução fica ligada ~28 min (checa novidades no início, responde
 # comandos no Telegram e manda lembretes) e, ao terminar, dispara a próxima.
-# O agendamento abaixo é só reserva, para religar a corrente se ela parar.
+# Pausa diária das 22h às 9h (Brasília): a corrente para às 22h e o
+# agendamento das 9h02 a religa. Os horários de hora em hora são reserva,
+# para religar a corrente se ela parar durante o dia. (Horários em UTC.)
 # Para DESLIGAR o monitor: aba Actions > Monitor de resgates > "..." > Disable workflow.
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "2 12 * * *"      # 09:02 em Brasília: volta da pausa
+    - cron: "17 12-23 * * *"  # reserva: 09:17 a 20:17 em Brasília
+    - cron: "17 0 * * *"      # reserva: 21:17 em Brasília
   workflow_dispatch:
     inputs:
       teste:
@@ -53,6 +57,8 @@ jobs:
           PLANO: ${{ vars.PLANO }}
           MINUTOS_LEMBRETE: ${{ vars.MINUTOS_LEMBRETE || '5' }}
           DURACAO_MINUTOS: ${{ vars.DURACAO_MINUTOS || '28' }}
+          PAUSA_INICIO: ${{ vars.PAUSA_INICIO || '22' }}
+          PAUSA_FIM: ${{ vars.PAUSA_FIM || '9' }}
           TESTE: ${{ inputs.teste }}
         run: |
           if [ "$TESTE" = "true" ]; then
@@ -73,7 +79,15 @@ jobs:
         if: ${{ !cancelled() && inputs.teste != true }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run monitor.yml --repo "${{ github.repository }}" --ref main
+          PAUSA_INICIO: ${{ vars.PAUSA_INICIO || '22' }}
+          PAUSA_FIM: ${{ vars.PAUSA_FIM || '9' }}
+        run: |
+          H=$(TZ=America/Sao_Paulo date +%-H)
+          if [ "$H" -ge "$PAUSA_FIM" ] && [ "$H" -lt "$PAUSA_INICIO" ]; then
+            gh workflow run monitor.yml --repo "${{ github.repository }}" --ref main
+          else
+            echo "Horário de pausa (${PAUSA_INICIO}h-${PAUSA_FIM}h): a corrente volta às ${PAUSA_FIM}h."
+          fi
 
       - name: Manter o agendamento ativo
         if: ${{ !cancelled() }}

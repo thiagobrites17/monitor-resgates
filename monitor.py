@@ -8,12 +8,14 @@ Cada execução fica ligada por alguns minutos (padrão 28) e:
 
 Comandos do Telegram:
   /novidades  checa agora e diz se há algo novo
+  /ultimos    os 5 itens cadastrados mais recentemente
   /ativos     lista os itens programados e os abertos com estoque
   /status     mostra a situação do monitor
   /ajuda      lista os comandos
 
 Configuração por variáveis de ambiente (no GitHub ficam em Secrets):
-  FIREBASE_API_KEY, FIREBASE_REFRESH_TOKEN      login no app (obrigatórias)
+  FIREBASE_API_KEY, FIREBASE_REFRESH_TOKEN      opcionais: só usados se a consulta
+                                                sem login for recusada
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID          bot e chat (obrigatórias)
   ANDROID_PACKAGE, ANDROID_CERT                 opcionais (cabeçalhos do app)
   COLECOES          padrão "Reward" (ex.: "Reward,Sweepstake")
@@ -51,6 +53,7 @@ MAX_ITENS_ATIVOS = 40
 
 COMANDOS = [
     ("novidades", "Checa agora se há algo novo"),
+    ("ultimos", "Os 5 itens cadastrados mais recentemente"),
     ("ativos", "Itens programados e abertos com estoque"),
     ("status", "Situação do monitor"),
     ("ajuda", "Lista os comandos"),
@@ -185,6 +188,7 @@ def obter_id_token(api_key, refresh_token):
 
 
 def consultar_colecao(id_token, colecao):
+    """Consulta os itens ativos. Sem id_token, consulta sem login."""
     consulta = {
         "structuredQuery": {
             "from": [{"collectionId": colecao}],
@@ -197,9 +201,8 @@ def consultar_colecao(id_token, colecao):
             },
         }
     }
-    resp = http_json(
-        URL_QUERY, consulta, cabecalhos={"Authorization": f"Bearer {id_token}"}, timeout=60
-    )
+    cab = {"Authorization": f"Bearer {id_token}"} if id_token else {}
+    resp = http_json(URL_QUERY, consulta, cabecalhos=cab, timeout=60)
     docs = []
     for linha in resp:
         doc = linha.get("document")
@@ -450,8 +453,8 @@ def dividir(texto, limite=LIMITE_TELEGRAM):
 # ---------------------------------------------------------------- monitor
 class Monitor:
     def __init__(self):
-        self.api_key = env("FIREBASE_API_KEY", obrigatorio=True)
-        self.refresh = env("FIREBASE_REFRESH_TOKEN", obrigatorio=True)
+        self.api_key = env("FIREBASE_API_KEY")
+        self.refresh = env("FIREBASE_REFRESH_TOKEN")
         mascarar(self.api_key)
         mascarar(self.refresh)
         self.colecoes = [c.strip() for c in env("COLECOES", "Reward").split(",") if c.strip()]
@@ -468,14 +471,31 @@ class Monitor:
     def salvar(self):
         salvar_estado(self.caminho, self.estado)
 
+    def consultar(self):
+        """Tenta sem login; se o acesso for recusado, usa o login (se configurado)."""
+        try:
+            docs = []
+            for col in self.colecoes:
+                docs.extend(consultar_colecao(None, col))
+            self.estado["modo"] = "sem login"
+            return docs
+        except RuntimeError as e:
+            recusado = str(e).startswith(("HTTP 401", "HTTP 403"))
+            if not (recusado and self.api_key and self.refresh):
+                raise
+            print(f"Consulta sem login recusada ({str(e)[:60]}); usando o login.")
+        id_token = obter_id_token(self.api_key, self.refresh)
+        docs = []
+        for col in self.colecoes:
+            docs.extend(consultar_colecao(id_token, col))
+        self.estado["modo"] = "com login"
+        return docs
+
     def checar(self):
         """Consulta o app e manda os avisos. Devolve quantas novidades houve."""
         agora = agora_utc()
         try:
-            id_token = obter_id_token(self.api_key, self.refresh)
-            docs = []
-            for col in self.colecoes:
-                docs.extend(consultar_colecao(id_token, col))
+            docs = self.consultar()
         except Exception as e:
             print(f"Falha ao consultar: {e}")
             if not self.estado.get("erro_avisado"):
@@ -508,6 +528,8 @@ class Monitor:
                 return
             if novidades == 0:
                 self.tg.enviar(f"Nada de novo desde a última checagem. ({self.texto_programados(3)})")
+        elif cmd == "/ultimos":
+            self.tg.enviar(self.texto_ultimos())
         elif cmd == "/ativos":
             self.tg.enviar(self.texto_ativos())
         elif cmd == "/status":
@@ -559,6 +581,24 @@ class Monitor:
         linhas.append(f"\nDados da checagem de {fmt_hora(ult)}. Use /novidades para atualizar.")
         return "\n".join(linhas)
 
+    def texto_ultimos(self, n=5):
+        itens = sorted(
+            self.estado.get("itens", {}).values(),
+            key=lambda i: i.get("criado") or "",
+            reverse=True,
+        )[:n]
+        if not itens:
+            return "Nenhum item encontrado ainda."
+        linhas = [f"🆕 <b>Últimos {len(itens)} cadastrados</b>"]
+        for i in itens:
+            linhas.append(
+                f"\n<b>{escapar(i['nome'])}</b>\n"
+                f"{tipo_item(i)} — ⭐ {i['estrelas']}\n"
+                f"🕒 Abre: {fmt_data(para_data(i['inicio']))} "
+                f"(cadastrado {fmt_hora(para_data(i.get('criado')))})"
+            )
+        return "\n".join(linhas)
+
     def texto_status(self):
         ult = para_data(self.estado.get("ultima_checagem"))
         itens = self.estado.get("itens", {})
@@ -566,6 +606,7 @@ class Monitor:
             "📊 <b>Status do monitor</b>\n"
             f"Última checagem: {fmt_hora(ult)}\n"
             f"Itens acompanhados: {len(itens)}\n"
+            f"Consulta: {self.estado.get('modo', '?')}\n"
             f"Programados: {len(programados(itens, agora_utc()))} "
             f"({self.texto_programados(1)})\n"
             f"Esta execução fica ligada até {fmt_hora(self.fim)}; "

@@ -402,9 +402,13 @@ def comparar(itens, estado, agora, plano):
             elif voltaram:
                 titulo = "🔁 Voltou estoque no tamanho " + ", ".join(escapar(t) for t in voltaram) + "!"
                 mensagens.append((titulo + "\n" + descrever(item), item.get("imagem")))
-            elif antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
-                mensagens.append("📅 Horário alterado\n" + descrever(item))
+
+            mudancas = alteracoes(antes, item, inicio, agora, mesma_base)
+            if antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
                 registro["lembrado"] = False
+            if mudancas:
+                texto = "✏️ <b>Alteração no resgate</b>\n" + "\n".join(mudancas) + "\n\n" + descrever(item)
+                mensagens.append(texto)
 
         atuais[chave] = registro
 
@@ -413,6 +417,38 @@ def comparar(itens, estado, agora, plano):
         mensagens.insert(0, resumo_inicial(atuais, agora))
         return mensagens, 0
     return mensagens, len(mensagens)
+
+
+def alteracoes(antes, item, inicio, agora, mesma_base):
+    """Lista as correções feitas no cadastro de um item já conhecido."""
+    linhas = []
+    if antes.get("nome") and antes.get("nome") != item["nome"]:
+        linhas.append(f"• Nome: {escapar(antes['nome'])} → {escapar(item['nome'])}")
+    if "estrelas" in antes and antes.get("estrelas") != item.get("estrelas"):
+        linhas.append(f"• Estrelas: {antes.get('estrelas')} → <b>{item.get('estrelas')}</b>")
+    if antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
+        de = para_data(antes.get("inicio"))
+        linhas.append(f"• Abertura: {fmt_data(de) if de else 'sem data'} → <b>{fmt_data(inicio)}</b>")
+    if antes.get("fim") != item.get("fim") and item.get("fim"):
+        de, ate = para_data(antes.get("fim")), para_data(item["fim"])
+        linhas.append(f"• Disponível até: {fmt_data(de) if de else 'sem data'} → {fmt_data(ate)}")
+    if mesma_base:
+        if antes.get("quantidade") is None and item.get("quantidade") is not None:
+            linhas.append("• Estoque cadastrado")
+        elif (
+            antes.get("quantidade") is not None
+            and item.get("quantidade") is not None
+            and numero(antes["quantidade"]) != numero(item["quantidade"])
+        ):
+            linhas.append(f"• Quantidade total: {antes['quantidade']} → {item['quantidade']}")
+    if "tamanhos" in antes:
+        de = [t[0] for t in antes.get("tamanhos") or []]
+        ate = [t[0] for t in item.get("tamanhos") or []]
+        if de != ate and ate:
+            linhas.append(f"• Tamanhos: {escapar(', '.join(de)) or 'nenhum'} → {escapar(', '.join(ate))}")
+    if antes.get("limite") is not None and numero(antes.get("limite")) != numero(item.get("limite")):
+        linhas.append(f"• Limite por sócio: {antes.get('limite')} → {item.get('limite')}")
+    return linhas
 
 
 def resumo_inicial(itens, agora):

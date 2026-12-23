@@ -10,6 +10,7 @@ name: Monitor de resgates
 on:
   schedule:
     - cron: "2 12 * * *"      # 09:02 em Brasília: volta da pausa
+    - cron: "7,12,22,27,37,47 12 * * *"  # reservas da volta: 09:07 a 09:47 (o GitHub às vezes atrasa ou pula)
     - cron: "17 12-23 * * *"  # reserva: 09:17 a 20:17 em Brasília
     - cron: "17 0 * * *"      # reserva: 21:17 em Brasília
   workflow_dispatch:

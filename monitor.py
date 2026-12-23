@@ -246,8 +246,19 @@ def resumir(doc):
     inicio = para_data(lote.get("StartDate__c") or c.get("StartDate__c"))
     fim = para_data(lote.get("CloseDate__c") or c.get("EndDate__c"))
     restante = lote.get("Remaining__c")
+    quantidade = lote.get("Quantity__c")
     if restante is None and validos:
-        restante = sum(int(r.get("Remaining__c") or 0) for r in validos)
+        restante = sum(numero(r.get("Remaining__c")) for r in validos)
+
+    # Vários lotes abrindo juntos = um por tamanho (ex.: "TAM M", "TAM G").
+    tamanhos = []
+    juntos = [r for r in validos if r.get("StartDate__c") == lote.get("StartDate__c")]
+    if len(juntos) > 1:
+        tamanhos = [
+            [nome_tamanho(r.get("Name")), r.get("Remaining__c"), r.get("Quantity__c")] for r in juntos
+        ]
+        restante = sum(numero(r.get("Remaining__c")) for r in juntos)
+        quantidade = sum(numero(r.get("Quantity__c")) for r in juntos)
 
     return {
         "id": c.get("Id") or doc["path"].rsplit("/", 1)[-1],
@@ -257,13 +268,29 @@ def resumir(doc):
         "secao": c.get("DisplaySection__c"),
         "inicio": inicio.isoformat() if inicio else None,
         "fim": fim.isoformat() if fim else None,
-        "quantidade": lote.get("Quantity__c"),
+        "quantidade": quantidade,
         "restante": restante,
+        "tamanhos": tamanhos,
         "limite": lote.get("LimitUser__c") or c.get("LimitUser__c"),
         "planos": c.get("LoyaltyAvailable__c") or "",
         "criado": doc.get("criado"),
         "imagem": c.get("ImageUrl__c") or c.get("ModalImageUrl__c"),
     }
+
+
+def numero(valor):
+    try:
+        return int(float(valor))
+    except (TypeError, ValueError):
+        return 0
+
+
+def nome_tamanho(nome):
+    nome = str(nome or "?").strip()
+    for prefixo in ("TAMANHO ", "TAM. ", "TAM "):
+        if nome.upper().startswith(prefixo):
+            return nome[len(prefixo):].strip()
+    return nome
 
 
 def disponivel_no_plano(item, plano):
@@ -291,6 +318,16 @@ def descrever(item):
         if item["limite"]:
             estoque += f" (limite {item['limite']} por sócio)"
         linhas.append(estoque)
+    if item.get("tamanhos"):
+        partes = []
+        for nome, restante, quantidade in item["tamanhos"]:
+            if restante is not None and numero(restante) <= 0:
+                partes.append(f"{escapar(nome)} (esgotado)")
+            elif restante is not None:
+                partes.append(f"{escapar(nome)} ({numero(restante)})")
+            else:
+                partes.append(escapar(nome))
+        linhas.append("📏 Tamanhos: " + " · ".join(partes))
     return "\n".join(linhas)
 
 
@@ -346,8 +383,25 @@ def comparar(itens, estado, agora, plano):
             mensagens.append((texto, item.get("imagem")))
         elif antes is not None:
             antes_rest, agora_rest = antes.get("restante"), item.get("restante")
-            if antes_rest is not None and agora_rest is not None and antes_rest <= 0 < agora_rest:
+            antes_tam = {t[0]: t[1] for t in antes.get("tamanhos") or []}
+            voltaram = [
+                t[0]
+                for t in item.get("tamanhos") or []
+                if antes_tam.get(t[0]) is not None and numero(antes_tam[t[0]]) <= 0 < numero(t[1])
+            ]
+            # Estado salvo antes de existir a lista de tamanhos guarda só o 1º lote;
+            # não compara o total nesse caso para não dar falso "voltou estoque".
+            mesma_base = "tamanhos" in antes or not item.get("tamanhos")
+            if (
+                mesma_base
+                and antes_rest is not None
+                and agora_rest is not None
+                and antes_rest <= 0 < agora_rest
+            ):
                 mensagens.append(("🔁 Voltou estoque!\n" + descrever(item), item.get("imagem")))
+            elif voltaram:
+                titulo = "🔁 Voltou estoque no tamanho " + ", ".join(escapar(t) for t in voltaram) + "!"
+                mensagens.append((titulo + "\n" + descrever(item), item.get("imagem")))
             elif antes.get("inicio") != item["inicio"] and inicio and inicio > agora:
                 mensagens.append("📅 Horário alterado\n" + descrever(item))
                 registro["lembrado"] = False

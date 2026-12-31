@@ -24,8 +24,10 @@ Configuração por variáveis de ambiente (no GitHub ficam em Secrets):
   DURACAO_MINUTOS   quanto tempo cada execução fica ligada (padrão 28)
   INTERVALO_MINUTOS de quanto em quanto tempo uma execução começa (padrão 30)
   INTERVALO_CONSULTA_SEGUNDOS  de quanto em quanto tempo checa os produtos (padrão 60)
-  PAUSA_INICIO      hora (Brasília) em que o monitor pausa (padrão 22)
-  PAUSA_FIM         hora (Brasília) em que o monitor volta (padrão 9)
+  PAUSA_INICIO      hora (Brasília) em que começa o modo noturno (padrão 22)
+  PAUSA_FIM         hora (Brasília) em que o modo noturno termina (padrão 9)
+                    No modo noturno a corrente continua viva, sem checagens
+                    automáticas, e os comandos do Telegram seguem funcionando.
   ARQUIVO_ESTADO    padrão "state/estado.json"
 
 Uso:
@@ -785,7 +787,7 @@ class Monitor:
             f"({self.texto_programados(1)})\n"
             f"Esta execução fica ligada até {fmt_hora(self.fim)}; "
             f"checagem de produtos a cada {self.consulta_seg} s.\n"
-            f"Pausa diária: {self.pausa_ini}h às {self.pausa_fim}h."
+            f"Modo noturno: {self.pausa_ini}h às {self.pausa_fim}h (sem checagens automáticas; comandos funcionam)."
         )
 
     # -------------------------------------------------------------- laço
@@ -797,7 +799,9 @@ class Monitor:
             i for i in programados(self.estado.get("itens", {}), agora)
             if para_data(i["inicio"]) < volta + timedelta(minutes=self.minutos)
         ]
-        texto = f"🌙 Monitor pausado até {self.pausa_fim}h. Cadastros feitos à noite serão avisados na volta."
+        texto = (f"🌙 Modo noturno até {self.pausa_fim}h: sem checagens automáticas, mas os comandos "
+                 "continuam funcionando (/novidades checa na hora). Cadastros feitos à noite serão avisados às "
+                 f"{self.pausa_fim}h.")
         if noite:
             texto += "\n\n⚠️ <b>Abrem durante a pausa (sem lembrete):</b>\n" + "\n".join(
                 f"• {escapar(i['nome'])} — {fmt_hora(para_data(i['inicio']))} — ⭐{i['estrelas']}"
@@ -807,25 +811,38 @@ class Monitor:
 
     def rodar(self, uma_vez=False):
         agora = agora_utc()
-        if em_pausa(agora, self.pausa_ini, self.pausa_fim):
-            # Execução no horário de pausa: só se foi pedida à mão (checagem avulsa).
-            if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
-                print("Horário de pausa: nada a fazer.")
-                return
-            uma_vez = True
-        self.fim = min(
-            agora + timedelta(minutes=self.duracao),
-            proximo_horario(agora, self.pausa_ini),
-        )
-        try:
-            self.checar()
-        except Exception:
+        noturno = em_pausa(agora, self.pausa_ini, self.pausa_fim)
+        if noturno:
+            # Modo noturno: a execução fica viva (para a corrente nunca parar),
+            # responde comandos, mas não faz checagens automáticas.
+            # Termina às PAUSA_FIM para a próxima já começar no modo normal.
+            self.fim = min(agora + timedelta(minutes=self.duracao), proximo_horario(agora, self.pausa_fim))
+            pedido_a_mao = (os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                            and os.environ.get("GITHUB_ACTOR", "") != "github-actions[bot]")
+            if pedido_a_mao or uma_vez:
+                try:
+                    self.checar()
+                except Exception:
+                    if uma_vez:
+                        sys.exit(1)
             if uma_vez:
-                sys.exit(1)
+                return
+        else:
+            self.fim = min(
+                agora + timedelta(minutes=self.duracao),
+                proximo_horario(agora, self.pausa_ini),
+            )
+            try:
+                self.checar()
+            except Exception:
+                if uma_vez:
+                    sys.exit(1)
         if uma_vez:
             return
         self.tg.registrar_comandos()
         proxima_checagem = agora_utc() + timedelta(seconds=self.consulta_seg)
+        if noturno:
+            proxima_checagem = self.fim + timedelta(days=1)  # sem checagens automáticas
 
         while True:
             agora = agora_utc()
@@ -865,7 +882,7 @@ class Monitor:
                         print(f"Falha ao responder {texto!r}: {e}")
             if updates:
                 self.salvar()
-        if em_pausa(self.fim + timedelta(minutes=1), self.pausa_ini, self.pausa_fim):
+        if not noturno and em_pausa(self.fim + timedelta(minutes=1), self.pausa_ini, self.pausa_fim):
             try:
                 self.aviso_pausa()
             except Exception as e:
